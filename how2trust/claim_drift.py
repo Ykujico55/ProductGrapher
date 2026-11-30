@@ -65,7 +65,12 @@ class _Index:
         for edge, node in self.calls[ref["file"]]:
             if edge["line"] <= ref["end"] and ref["line"] <= edge["end"]:
                 path = renames.get(node["file"], node["file"])
-                found.append((edge["kind"], path, node["kind"], node["qualname"]))
+                kind, qual = node["kind"], node["qualname"]
+                # Older exports pointed a constructor call at the class; the
+                # analyzer now names the initializer that actually runs.
+                if qual.endswith(".__init__"):
+                    qual, kind = qual[:-len(".__init__")], "class"
+                found.append((edge["kind"], path, kind, qual))
         return sorted(found)
 
 

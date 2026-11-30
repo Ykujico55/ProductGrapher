@@ -43,8 +43,13 @@ class EvidencedCallsTest(unittest.TestCase):
         self.assertCountEqual([(e["source"], e["target"], e["line"]) for e in calls], [
             ("function:app.py:use", "function:app.py:rewrite", 16),
             ("function:app.py:use", "function:app.py:reader", 16),
+            # The decorator itself runs once, where the decorated function is defined.
+            ("module:app.py", "function:app.py:wrap", 11),
         ])
-        self.assertTrue(all("contextmanager" in e["basis"] for e in calls))
+        self.assertTrue(all(e["basis"] in {"contextlib.contextmanager 工厂调用", "装饰器在定义时被调用"}
+                            for e in calls))
+        # An unknown decorator still prevents claiming that `decorated()` reaches it.
+        self.assertFalse(any(e["target"] == "function:app.py:decorated" for e in calls))
 
     def test_first_iterable_uses_outer_binding_but_comprehension_body_does_not(self):
         graph = analyze_source("""

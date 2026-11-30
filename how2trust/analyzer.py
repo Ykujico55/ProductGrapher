@@ -60,6 +60,13 @@ def method_call(expr, name):
     return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == name
 
 
+def call_root(expr):
+    """Left-most name of a callable expression; None when it starts with something else."""
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        expr = expr.value
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
 def unpack_assignment(target, value):
     """Pair names with RHS expressions only when the unpacking shape is literal."""
     if not isinstance(target, (ast.Tuple, ast.List)):
@@ -160,6 +167,8 @@ class Index:
         self.edges = []
         self.diagnostics = []
         self.writes = []
+        self.iterations = []
+        self.raises = []
         self.replaced = set()
         self.import_guards = []
         self.reaching_names = {}
@@ -259,9 +268,17 @@ class Index:
                 # Defaults, decorators and annotations are outside the function body.
                 return
             if isinstance(expr, SCOPED_EXPRESSIONS):
-                # Only the first iterable of a comprehension is evaluated in
-                # the enclosing scope. Its target can shadow names in the body.
-                outer_iter = None if isinstance(expr, ast.Lambda) else expr.generators[0].iter
+                # A comprehension runs in the enclosing scope, except for its own
+                # targets. A lambda body runs later, at a call site we cannot see.
+                deferred = isinstance(expr, ast.Lambda)
+                outer_iter = None if deferred else expr.generators[0].iter
+                shadowed = set()
+                if not deferred:
+                    for clause in expr.generators:
+                        shadowed.update(node.id for node in ast.walk(clause.target)
+                                        if isinstance(node, ast.Name))
+                        if clause.iter is not outer_iter:
+                            self.iterations.append((scope, clause.iter))
                 pending = [expr]
                 while pending:
                     node = pending.pop()
@@ -270,10 +287,15 @@ class Index:
                         continue
                     if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
                         bind(node.target.id, "unknown", None, node)
+                        shadowed.add(node.target.id)
                     if isinstance(node, ast.Call):
-                        self.diagnose(scope.path, node, "嵌套表达式的调用目标未解析", scope.id,
-                                      category="unresolved", expression=ast.unparse(node.func),
-                                      column=node.col_offset + 1)
+                        root = call_root(node.func)
+                        if not deferred and root is not None and root not in shadowed:
+                            scope.exprs.append(node)
+                        else:
+                            self.diagnose(scope.path, node, "嵌套表达式的调用目标未解析", scope.id,
+                                          category="unresolved", expression=ast.unparse(node.func),
+                                          column=node.col_offset + 1)
                     pending.extend(ast.iter_child_nodes(node))
                 return
             if isinstance(expr, (ast.Import, ast.ImportFrom)):
@@ -328,6 +350,13 @@ class Index:
                     self.writes.append((scope, expr))
             if isinstance(expr, ast.Call):
                 scope.exprs.append(expr)
+            if isinstance(expr, (ast.For, ast.AsyncFor)):
+                # The iteration protocol dispatches to __iter__/__next__ when the
+                # iterable is a local instance; resolved after bindings are built.
+                self.iterations.append((scope, expr.iter))
+            if isinstance(expr, ast.Raise) and isinstance(expr.exc, (ast.Name, ast.Attribute)):
+                # `raise Error` instantiates the exception class before raising it.
+                self.raises.append((scope, expr))
             if isinstance(expr, ast.If):
                 scope.branches.append(expr)
             if isinstance(expr, ast.Try):
@@ -384,6 +413,15 @@ class Index:
             modules = self.modules[name]
             return ("node", modules[0].id) if len(modules) == 1 else None
         return ("path", name)
+
+    def builtin_free(self, scope, name):
+        """True when no enclosing scope rebinds the builtin we are about to use."""
+        current = scope
+        while current is not None:
+            if current.star_imports or name in current.bindings:
+                return False
+            current = current.parent
+        return True
 
     def member(self, ref, name, seen):
         if not ref:
@@ -477,7 +515,7 @@ class Index:
 
     def constructed_instance(self, ref, seen):
         if not self.class_target(ref):
-            return None
+            return self.returned_instance(ref, seen)
         lineage = list(self.class_chain(self.scopes[ref[1]], seen))
         if any(owner is None or owner.tree.keywords for owner in lineage):
             return None
@@ -496,6 +534,40 @@ class Index:
                     return None
                 return self.resolve(method, body[0].value, seen | {(owner.id, "__new__")})
         return ("instance", ref[1])
+
+    def returned_instance(self, ref, seen):
+        """A local function whose every return is one class instance acts as its factory."""
+        if not ref or ref[0] != "node":
+            return None
+        node = self.nodes.get(ref[1])
+        if not node or node["kind"] not in {"function", "method"}:
+            return None
+        scope = self.scopes.get(ref[1])
+        if scope is None or (scope.id, "return") in seen:
+            return None
+        found = None
+        for value in self.returned_values(scope.tree):
+            variant = self.resolve(scope, value, seen | {(scope.id, "return")})
+            if not variant or variant[0] != "instance":
+                return None
+            if found is not None and found[1] != variant[1]:
+                return None
+            found = variant
+        return found
+
+    @staticmethod
+    def returned_values(tree):
+        """Returned expressions of this function only, never those of nested definitions."""
+        pending = list(tree.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, DEFINITIONS):
+                continue
+            if isinstance(node, ast.Return):
+                if node.value is not None:
+                    yield node.value
+                continue
+            pending.extend(ast.iter_child_nodes(node))
 
     def reaching_definition(self, path, use):
         if path not in self.reaching_names:
@@ -549,6 +621,12 @@ class Index:
         if isinstance(expr, ast.Attribute):
             return self.member(self.resolve(scope, expr.value, seen), expr.attr, seen)
         if isinstance(expr, ast.Call):
+            if (isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and len(expr.args) >= 2
+                    and self.builtin_free(scope, "getattr")):
+                # getattr(obj, "name") is a static lookup when the name is a literal.
+                attribute = literal(expr.args[1])
+                if attribute:
+                    return self.member(self.resolve(scope, expr.args[0], seen), attribute, seen)
             target = self.resolve(scope, expr.func, seen)
             return self.constructed_instance(target, seen)
         if isinstance(expr, ast.Name):
@@ -929,15 +1007,34 @@ class Index:
         if not isinstance(target.tree, DEFINITIONS):
             return False
         for dec in target.tree.decorator_list:
-            if (self.nodes[target.id]["kind"] != "method" or not isinstance(dec, ast.Name)
-                    or dec.id not in {"classmethod", "staticmethod"}):
+            if (self.nodes[target.id]["kind"] == "method" and isinstance(dec, ast.Name)
+                    and dec.id in {"classmethod", "staticmethod"}):
+                outer = target.parent
+                while outer:
+                    if outer.star_imports or dec.id in outer.bindings:
+                        return False
+                    outer = outer.parent
+                continue
+            if not self.returns_parameter(target.parent, dec):
                 return False
-            outer = target.parent
-            while outer:
-                if outer.star_imports or dec.id in outer.bindings:
-                    return False
-                outer = outer.parent
         return True
+
+    def returns_parameter(self, scope, decorator):
+        """A local decorator that returns its single argument keeps the callable identity."""
+        expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+        ref = self.resolve(scope, expr)
+        if not ref or ref[0] != "node" or self.nodes[ref[1]]["kind"] not in {"function", "method"}:
+            return False
+        tree = self.scopes[ref[1]].tree
+        if not isinstance(tree, ast.FunctionDef) or tree.decorator_list:
+            return False
+        positional = tree.args.posonlyargs + tree.args.args
+        if len(positional) != 1:
+            return False
+        body = tree.body[1:] if ast.get_docstring(tree) is not None else tree.body
+        last = body[-1] if body else None
+        return (isinstance(last, ast.Return) and isinstance(last.value, ast.Name)
+                and last.value.id == positional[0].arg)
 
     def class_target(self, ref):
         return self.callable_node(ref) and self.nodes[ref[1]]["kind"] == "class"
@@ -956,6 +1053,26 @@ class Index:
                 return "contextlib.contextmanager 工厂调用"
         return None
 
+    def constructor_init(self, ref):
+        """Return the ``__init__`` a constructor call executes, if it is defined."""
+        if not ref or ref[0] != "node" or self.nodes[ref[1]]["kind"] != "class":
+            return None
+        method = self.member(("instance", ref[1]), "__init__", frozenset())
+        if not method or method[0] != "node" or self.nodes[method[1]]["kind"] != "method":
+            return None
+        return method
+
+    def decorator_calls(self, scope):
+        """A decorator expression runs once, when the decorated object is defined."""
+        owner = scope.parent
+        for decorator in scope.tree.decorator_list:
+            expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+            ref = self.resolve(owner, expr)
+            if not self.callable_node(ref):
+                continue
+            self.add_edge(owner.id, ref[1], "calls", scope.path, decorator,
+                          basis="装饰器在定义时被调用", expression=ast.unparse(expr))
+
     def connect(self):
         self.resolve_import_guards()
         for scope, attr in self.writes:
@@ -970,6 +1087,8 @@ class Index:
                     ref = self.resolve(scope.parent, base)
                     if self.class_target(ref):
                         self.add_edge(scope.id, ref[1], "inherits", scope.path, base)
+            if isinstance(tree, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and tree.decorator_list:
+                self.decorator_calls(scope)
             if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.route_entries(scope)
             if isinstance(tree, ast.Module):
@@ -981,8 +1100,14 @@ class Index:
                     target = self.resolve(scope, expr.func)
                     basis = self.call_basis(target)
                     if basis:
-                        self.add_edge(scope.id, target[1], "calls", scope.path, expr,
-                                      basis=basis, expression=ast.unparse(expr.func))
+                        init = self.constructor_init(target)
+                        if init:
+                            # Python runs __init__ before the expression yields the instance.
+                            self.add_edge(scope.id, init[1], "calls", scope.path, expr,
+                                          basis="构造调用运行 __init__", expression=ast.unparse(expr.func))
+                        else:
+                            self.add_edge(scope.id, target[1], "calls", scope.path, expr,
+                                          basis=basis, expression=ast.unparse(expr.func))
                     else:
                         self.diagnose(scope.path, expr, "调用目标未解析 · " + ast.unparse(expr.func), scope.id)
                         site = (scope.path, expr.lineno, expr.col_offset, expr.end_lineno, expr.end_col_offset)
@@ -997,6 +1122,25 @@ class Index:
                                 "instance", scope.parent.id):
                             self.add_edge(scope.parent.id, target[1], "associates", scope.path, expr,
                                           basis="实例属性赋值", expression=ast.unparse(attr))
+        for scope, expr in self.iterations:
+            # `for x in obj` dispatches to obj.__iter__ and the iterator's __next__.
+            ref = self.resolve(scope, expr)
+            if not ref or ref[0] != "instance":
+                continue
+            for name in ("__iter__", "__next__"):
+                method = self.member(("instance", ref[1]), name, frozenset())
+                if method and method[0] == "node" and self.nodes[method[1]]["kind"] == "method":
+                    self.add_edge(scope.id, method[1], "calls", scope.path, expr,
+                                  basis="迭代协议", expression=f"{ast.unparse(expr)}.{name}")
+        for scope, expr in self.raises:
+            # `raise A` runs A.__init__ first; `raise A(...)` is an ordinary call.
+            ref = self.resolve(scope, expr.exc)
+            if not ref or ref[0] != "node" or self.nodes[ref[1]]["kind"] != "class":
+                continue
+            init = self.constructor_init(ref)
+            if init:
+                self.add_edge(scope.id, init[1], "calls", scope.path, expr,
+                              basis="抛出异常时构造实例", expression=ast.unparse(expr.exc))
 
 
 def analyze(root: Path) -> dict:

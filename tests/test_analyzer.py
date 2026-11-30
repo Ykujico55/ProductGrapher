@@ -157,7 +157,7 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(self.relations(graph, "inherits"), {("Store", "Base")})
         self.assertEqual(self.relations(graph, "associates"), {("Service", "Store")})
         self.assertEqual(self.relations(graph, "calls"), {
-            ("cancel", "Service"), ("cancel", "Service.cancel"), ("Service.cancel", "Store.save"),
+            ("cancel", "Service.__init__"), ("cancel", "Service.cancel"), ("Service.cancel", "Store.save"),
             ("Service.__init__", "Store")})
         for e in graph["edges"]:
             lines = graph["files"][e["file"]].splitlines()
@@ -211,7 +211,9 @@ class AnalyzerTest(unittest.TestCase):
                 decorated()
         """})
         self.assertFalse(any(n["kind"] == "entry" for n in graph["nodes"]))
-        self.assertEqual(self.relations(graph, "calls"), {("app", "One")})
+        # `One()` constructs the class (no __init__ here); `wrapper` runs where
+        # `decorated` is defined. Calling `decorated()` itself stays unresolved.
+        self.assertEqual(self.relations(graph, "calls"), {("app", "One"), ("app", "wrapper")})
         callers = {d.get("caller", "").split(":")[-1] for d in graph["diagnostics"]}
         self.assertTrue({"action", "conditional", "patch", "user"} <= callers)
 
