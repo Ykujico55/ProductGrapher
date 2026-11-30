@@ -291,5 +291,9 @@ def collaboration_graph(graph, guide=None):
         module["nodeIds"].sort()
         refs = {(r["file"], r["line"]): r for r in module["refs"]}
         module["refs"] = [refs[key] for key in sorted(refs)]
-    return {"modules": sorted(visible, key=lambda m: (m["label"], m["id"])), "relations": relations,
-            "internalSites": sorted(internal_sites, key=site_order)}
+    collaboration = {"modules": sorted(visible, key=lambda m: (m["label"], m["id"])), "relations": relations,
+                     "internalSites": sorted(internal_sites, key=site_order)}
+    if "executionOrder" in graph:
+        from .business_flow import business_flow
+        collaboration["flow"] = business_flow(graph, collaboration)
+    return collaboration

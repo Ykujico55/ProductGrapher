@@ -5,6 +5,32 @@ from collections import defaultdict
 from .project import branch, ref
 
 
+def _local_execution(graph, nodes, edges, ranges):
+    # An incoming caller may be represented by a single invocation. Its full
+    # outline would reveal source outside the selected evidence.
+    members = {n["id"] for n in nodes}
+    edge_ids = {e["id"] for e in edges}
+
+    def project_steps(steps):
+        result = []
+        for step in steps:
+            item = dict(step)
+            if item.get("targetId") not in members or item.get("edgeId") not in edge_ids:
+                item.pop("targetId", None)
+                item.pop("edgeId", None)
+                item.pop("activation", None)
+            if "branches" in item:
+                item["branches"] = [{**branch, "steps": project_steps(branch["steps"])}
+                                    for branch in item["branches"]]
+            result.append(item)
+        return result
+
+    outlines = graph.get("executionOrder", {})
+    return {n["id"]: project_steps(outlines[n["id"]]) for n in nodes
+            if n["id"] in outlines and any(start <= n["line"] and n["end"] <= end
+                                            for start, end in ranges.get(n["file"], []))}
+
+
 def local_export_graph(graph, view):
     ranges = defaultdict(list)
     for r in view["sourceRanges"]:
@@ -32,4 +58,5 @@ def local_export_graph(graph, view):
                         for n in nodes]
     return {"schema": graph["schema"], "name": graph["name"], "snapshot": graph["snapshot"], "tree": tree,
             "files": files, "nodes": nodes, "edges": edges, "diagnostics": [], "localOnly": True,
+            "executionOrder": _local_execution(graph, nodes, edges, ranges),
             "localBusinessViews": [view], "initialLocalView": view["id"]}

@@ -181,6 +181,8 @@ def build_graph(root):
     # navigation layers are derived from it, just like the collaboration view.
     graph["fileRoles"] = {file: source_role(file) for file in graph["files"]}
     graph["sourceTree"] = source_tree(tree, nodes, graph["fileRoles"])
+    from .execution_order import execution_order
+    graph["executionOrder"] = execution_order(graph)
     from .collaboration import collaboration_graph
     graph["collaboration"] = collaboration_graph(graph)
     return graph

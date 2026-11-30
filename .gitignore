@@ -20,6 +20,7 @@ dist/
 /examples/*.html
 !/examples/delivery-review.html
 !/examples/fulfillment-architecture.html
+!/examples/fulfillment-business-flow.html
 !/examples/order-map.html
 
 # The documentation and regression tests use these fixtures from development runs.

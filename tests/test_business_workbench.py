@@ -35,6 +35,10 @@ class BusinessWorkbenchTests(unittest.TestCase):
             (root / "worker.py").write_text("def save(): pass\n")
             (root / "test_job.py").write_text("def test_job(): pass\n")
             graph = build_graph(root)
+            start = "function:job.py:submit"
+            initial_module = next(s["moduleId"] for s in graph["collaboration"]["flow"]["starts"]
+                                  if s["nodeId"] == start)
+            self.assertEqual(initial_module, "collab:file:job.py")
             model = ModelClient({"base_url": "http://localhost", "model": "fixture"})
             store = SemanticStore(graph, model, "", root / "cache")
             discussion = Discussion(root / "state.db", graph)
@@ -51,6 +55,15 @@ class BusinessWorkbenchTests(unittest.TestCase):
                         live = json.load(response)
                     self.assertEqual(live["semantics"], result["semantics"])
                     self.assertEqual(live["collaboration"], result["collaboration"])
+                    # Generating business names in the live workbench replaces the
+                    # file-level participants without changing the order or call site.
+                    collab = result["collaboration"]
+                    modules = {m["id"]: m["label"] for m in collab["modules"]}
+                    after = next(s for s in collab["flow"]["starts"] if s["nodeId"] == start)
+                    self.assertEqual(modules[after["moduleId"]], "submit")
+                    branch = next(s for s in collab["flow"]["steps"][start] if s["kind"] == "if")
+                    call = next(s for s in branch["branches"][0]["steps"] if s["kind"] == "call")
+                    self.assertEqual((modules[call["moduleId"]], call["line"]), ("save", 3))
                     self.assertEqual(live["semantics"]["coverage"], {"eligible": 4, "explained": 2})
                     site = live["collaboration"]["relations"][0]["sites"][0]
                     self.assertEqual((site["file"], site["conditions"][0]["line"]), ("job.py", 3))

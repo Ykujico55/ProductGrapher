@@ -53,11 +53,20 @@
         <div class="diagram-head"><strong><span class="live-dot"></span><span id="canvas-name">产品结构图</span></strong>
           <select id="root-layer" aria-label="首页图层" class="light-btn" hidden></select>
           <span id="canvas-count"></span><button id="call-range" class="light-btn" hidden></button>
+          <button type="button" id="business-flow-toggle" class="light-btn" aria-controls="business-flow" aria-pressed="false" hidden>业务顺序</button>
+          <button type="button" id="call-execution" class="light-btn" aria-haspopup="dialog" hidden>执行顺序</button>
           <button type="button" id="call-dependencies" class="light-btn" hidden aria-pressed="false">显示仓外调用</button>
           <button type="button" id="fullscreen-inspector" class="light-btn" aria-controls="graph-inspector" aria-expanded="false" hidden><i data-icon="panel"></i>检查器</button>
           <button type="button" id="fullscreen" class="light-btn" aria-controls="canvas" aria-pressed="false"><i data-icon="expand"></i><span>全屏查看</span></button>
         </div>
         <div class="canvas" id="canvas">
+          <section id="business-flow" aria-label="业务顺序图" hidden>
+            <div class="flow-nav">
+              <label>业务起点 <select id="flow-start" class="light-btn"></select></label>
+              <button type="button" id="flow-back" class="light-btn" hidden>返回上一步调用</button>
+            </div>
+            <div id="flow-chart"></div>
+          </section>
           <svg id="drawing" aria-label="可交互架构图" role="group"></svg>
           <div id="empty-graph" hidden></div>
           <div class="canvas-tools">
@@ -88,6 +97,24 @@
       <div class="inspect-content" id="inspect-content"></div>
     </aside>
   </main>
+  <dialog id="execution-dialog" aria-labelledby="execution-title">
+    <header class="execution-head">
+      <div><div class="execution-type"><i data-icon="route"></i>执行顺序</div><h2 id="execution-title"></h2></div>
+      <button type="button" id="execution-close" class="light-btn">返回原图</button>
+    </header>
+    <div class="execution-nav">
+      <button type="button" id="execution-back" class="light-btn" hidden>返回上一层</button>
+      <label id="execution-picker-label" hidden>选择函数 <select id="execution-picker" class="light-btn"></select></label>
+      <span id="execution-location"></span>
+    </div>
+    <div class="execution-map">
+      <section class="execution-lane" aria-label="函数内的执行步骤">
+        <p class="execution-guide">按 Python 源码从上往下读，实际分支和循环次数取决于运行条件。遇到返回或抛错会跳过当前路径后续的普通步骤，退出时仍可执行 finally。</p>
+        <div id="execution-steps"></div>
+      </section>
+      <aside id="execution-source" aria-label="执行步骤的源码"></aside>
+    </div>
+  </dialog>
   <dialog id="diag-dialog"><div class="dialog-title"><h2>分析记录</h2><button class="icon-btn" id="diag-close" aria-label="关闭"><i data-icon="close"></i></button></div><div id="diag-list"></div></dialog>
   <dialog id="compare-dialog" aria-labelledby="compare-title">
     <div class="dialog-title"><h2 id="compare-title">核对旧图中的业务结论</h2><button type="button" class="icon-btn" id="compare-close" aria-label="关闭核对结果"><i data-icon="close"></i></button></div>

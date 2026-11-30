@@ -151,6 +151,7 @@
   const linksPerPage = 5;
   let modulePage = 0;
   let moduleDrill = null;
+  let flowSession = null;
   let generation = null, generationMonitor = null, serviceProgress = null;
   let activeLocal = null, localOrigin = null, localPending = false, localError = "";
   const localItems = new Map(), localLinks = new Map();
@@ -341,6 +342,7 @@
     generationMonitor = null;
   }
   function applyGeneration(result, job) {
+    leaveFlow();
     stopGenerationMonitor();
     showGeneration(null);
     if (state.semanticLlm) state.semanticLlm.canRegenerate = false;
@@ -459,6 +461,7 @@
   }
   function openLocal(item) {
     if (!item) return;
+    leaveFlow();
     if (view !== "local") {
       localOrigin = {view, scope, chosen, moduleDrill, inspector, callFocus, wholeCallGraph, currentThread,
         requestedSource, search: $("search").value, scale, offset: {...offset}, canvasSize, framing};
@@ -603,6 +606,7 @@
   function navigate(id) {
     if (!tree.has(id)) return;
     if (graph.localOnly) return;
+    leaveFlow();
     leaveLocal(false);
     moduleDrill = null;
     const oldSourceLayer = view === "product" && $("root-layer").value === "source";
@@ -621,6 +625,7 @@
     callFocus = view === "call" && focusSymbol ? symbol.id : null;
   }
   function locateSymbol(node, sourceRef = null) {
+    leaveFlow();
     const nextView = node.kind === "class" ? "class" : "call";
     // Within an entry, keep its call graph as the context for further exploration.
     if (view !== nextView || !scopedCode.items.some(n => n.id === node.id)) {
@@ -1483,7 +1488,338 @@
     return sites;
   }
 
+  const executionKinds = {
+    call: "调用", if: "条件判断", loop: "循环", try: "异常处理", with: "上下文管理",
+    match: "模式匹配", select: "条件求值", return: "返回", raise: "抛出异常", break: "结束循环",
+    continue: "进入下一轮", await: "等待", yield: "产出", assign: "赋值", statement: "语句", deferred: "延迟执行",
+  };
+  const executionCallKinds = {
+    local: "仓内调用", builtin: "内置调用", stdlib: "标准库调用", external: "外部调用", unresolved: "目标未解析",
+  };
+  let executionSession = null;
+  function hasExecution(id) {
+    return nodes.has(id) && Array.isArray(graph.executionOrder?.[id]);
+  }
+  function executionFunctions(ids) {
+    const functions = [], pending = [...ids], seen = new Set();
+    for (let i = 0; i < pending.length; i++) {
+      const id = pending[i];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (hasExecution(id)) {
+        functions.push(id);
+        continue;
+      }
+      const group = localItems.get(id) || modules.get(id) || tree.get(id);
+      if (group) {
+        pending.push(...(group.nodeIds || []));
+        for (const child of group.children || []) pending.push(child.id);
+      }
+      for (const edge of out.get(id) || []) {
+        if (edge.kind === "handles" || edge.kind === "contains") pending.push(edge.target);
+      }
+    }
+    return functions;
+  }
+  function executionAddress(hash) {
+    // Some offline viewers expose a read-only URL. The diagram remains navigable there.
+    try {
+      const url = new URL(window.location.href);
+      url.hash = hash;
+      window.history.replaceState(window.history.state, "", url);
+    } catch { /* embedded file viewer */ }
+  }
+  function openExecution(ids, origin = window.location.hash) {
+    const candidates = executionFunctions(ids);
+    if (!candidates.length) return toast("当前范围没有可展开执行顺序的完整函数或方法。");
+    const dialog = $("execution-dialog");
+    executionSession = {candidates, origin, stack: [{id: candidates[0]}]};
+    const picker = $("execution-picker");
+    picker.replaceChildren();
+    if (candidates.length > 1) {
+      for (const id of candidates) {
+        const node = nodes.get(id);
+        picker.add(new Option(node.qualname + " · " + node.file + ":" + node.line, id));
+      }
+    }
+    if (!dialog.open) dialog.showModal();
+    renderExecution();
+  }
+  function showExecutionEntry(body, id) {
+    if (!id || !graph.executionOrder || id === productRoot.id) return;
+    const candidates = executionFunctions([id]);
+    if (!candidates.length) return;
+    const button = action("查看执行顺序", "light-btn inspect-execution", () => openExecution(candidates));
+    button.setAttribute("aria-haspopup", "dialog");
+    body.append(button);
+  }
+  function renderExecution() {
+    const {stack, candidates} = executionSession;
+    const page = stack.at(-1), node = nodes.get(page.id), steps = graph.executionOrder[page.id];
+    $("execution-title").textContent = node.qualname;
+    const path = stack.slice(0, -1).map(frame => nodes.get(frame.id).qualname);
+    $("execution-location").textContent = (path.length ? path.join(" → ") + " → " : "") + node.file + " · L" + node.line;
+    $("execution-back").hidden = stack.length < 2;
+    $("execution-picker-label").hidden = stack.length > 1 || candidates.length < 2;
+    $("execution-picker").value = page.id;
+    const diagram = $("execution-steps");
+    diagram.replaceChildren();
+    let selectedButton = null;
+    function inspect(step, button) {
+      selectedButton?.setAttribute("aria-pressed", "false");
+      selectedButton = button;
+      button.setAttribute("aria-pressed", "true");
+      page.selected = step;
+      const source = $("execution-source");
+      source.replaceChildren(html("h3", "", "步骤源码"), html("p", "execution-focus", step.label));
+      if (step.activation) source.append(html("p", "execution-activation", step.activation));
+      if (hasExecution(step.targetId)) {
+        const target = nodes.get(step.targetId);
+        const enter = action("进入 " + target.qualname, "light-btn execution-enter", () => {
+          page.scrollTop = diagram.parentElement.scrollTop;
+          stack.push({id: target.id});
+          renderExecution();
+          $("execution-back").focus();
+        });
+        enter.id = "execution-enter";
+        source.append(enter);
+      } else if (step.category === "local" && graph.localOnly) {
+        source.append(html("p", "subtle", "目标的完整执行步骤未收录在本次选区导出中。"));
+      }
+      source.append(proof(step, true));
+      source.scrollTop = 0;
+    }
+    function draw(list, host) {
+      const lane = html("ol", "execution-path");
+      host.append(lane);
+      for (const [i, step] of list.entries()) {
+        const row = html("li"), content = html("span", "execution-content");
+        const button = action("", "execution-step", () => inspect(step, button));
+        const kind = (step.kind === "call" && executionCallKinds[step.category]) || executionKinds[step.kind] || step.kind;
+        button.dataset.kind = step.kind;
+        button.setAttribute("aria-pressed", "false");
+        content.append(html("small", "", kind), html("code", "", step.label));
+        if (step.activation) content.append(html("span", "execution-activation", step.activation));
+        button.append(html("span", "execution-number", i + 1), content, html("span", "execution-line", "L" + step.line));
+        lane.append(row);
+        row.append(button);
+        if (step === (page.selected || steps[0])) inspect(step, button);
+        for (const branch of step.branches || []) {
+          const branchBox = html("section", "execution-branch");
+          branchBox.append(html("h4", "", branch.label));
+          row.append(branchBox);
+          if (branch.steps.length) draw(branch.steps, branchBox);
+        }
+      }
+    }
+    if (steps.length) draw(steps, diagram);
+    else {
+      diagram.append(html("p", "small-empty", "此定义没有单列的执行步骤。"));
+      $("execution-source").replaceChildren(html("h3", "", "函数定义"), proof(node, true));
+    }
+    diagram.parentElement.scrollTop = page.scrollTop || 0;
+    executionAddress("#view=execution&node=" + encodeURIComponent(node.id));
+  }
+
+  const flowFrame = () => flowSession.stack.at(-1);
+  const flowStartKey = s => s.edgeId || s.nodeId;
+  function flowModule(id) {
+    const mod = modules.get(id);
+    if (!mod) return "未归组模块";
+    return mod.basis === "源码模块" ? "源码模块 · " + mod.label : mod.label;
+  }
+  function flowTitle(id) {
+    const n = nodes.get(id);
+    return n && (businessTitle(n) || n.qualname || n.label);
+  }
+  function leaveFlow() {
+    if (!flowSession) return;
+    const origin = flowSession.origin;
+    flowSession = null;
+    chosen = origin.chosen;
+    inspector = origin.inspector;
+    currentThread = origin.thread;
+    requestedSource = origin.source;
+    if (new URLSearchParams(window.location.hash.slice(1)).get("view") === "business-flow")
+      executionAddress(origin.hash);
+  }
+  function flowStartsInScope(starts) {
+    const keys = graphKeys().filter(id => id !== productRoot.id);
+    if (!keys.length && scope !== productRoot) keys.push(scope.id);
+    if (!keys.length) return starts;
+    const members = new Set(keys);
+    for (const id of keys) {
+      const group = modules.get(id) || tree.get(id);
+      if (group) for (const key of aggregate(group)) members.add(key);
+    }
+    return starts.filter(s => members.has(s.moduleId) || members.has(s.nodeId) ||
+      members.has(s.entryId) || members.has(s.entryModuleId));
+  }
+  function selectFlowFrame() {
+    const frame = flowFrame();
+    chosen = new Set(frame ? [frame.step?.edgeId || (!frame.step && frame.edgeId) || frame.nodeId] : []);
+    inspector = "evidence";
+    currentThread = "";
+    requestedSource = null;
+    render();
+  }
+  function openFlow(id, entryId, siteId) {
+    const data = graph.collaboration?.flow;
+    if (!data) return;
+    const starts = id ? data.starts : flowStartsInScope(data.starts);
+    const start = id ? starts.find(s => s.nodeId === id && (entryId ? s.entryId === entryId : !s.entryId) &&
+      (!siteId || s.edgeId === siteId)) ||
+      (!entryId && starts.find(s => s.nodeId === id)) : starts[0];
+    if (id && !start) return toast("该起点没有可定位的业务流程。");
+    const hash = window.location.hash;
+    flowSession = {starts, stack: start ? [{...start}] : [],
+      origin: {chosen, inspector, thread:currentThread, source:requestedSource,
+        hash:new URLSearchParams(hash.slice(1)).get("view") === "business-flow" ? "#view=business" : hash}};
+    const picker = $("flow-start");
+    picker.replaceChildren();
+    for (const s of starts) {
+      const node = nodes.get(s.nodeId);
+      const title = s.entryId ? nodes.get(s.entryId)?.label + " → " + flowTitle(s.nodeId) : flowTitle(s.nodeId);
+      const option = new Option(flowModule(s.moduleId) + " · " + title, flowStartKey(s));
+      option.title = node.file + " · " + node.qualname;
+      picker.add(option);
+    }
+    selectFlowFrame();
+  }
+  function enterFlow(step) {
+    if (flowSession.stack.some(frame => frame.nodeId === step.targetId)) return;
+    flowFrame().scroll = $("flow-chart").scrollTop;
+    flowSession.stack.push({nodeId:step.targetId, moduleId:step.moduleId});
+    selectFlowFrame();
+    $("flow-back").focus({preventScroll:true});
+  }
+  function flowStepTitle(step) {
+    if (step.kind !== "call") return step.label;
+    const target = nodes.get(step.targetId);
+    if (target?.kind === "class" && !businessTitle(target)) return "构造 " + target.qualname;
+    return flowTitle(step.targetId) || step.label;
+  }
+  function flowEvidence(body) {
+    const frame = flowFrame();
+    if (!frame) {
+      body.append(html("p", "small-empty", "当前范围没有可定位的跨模块业务顺序。"));
+      return;
+    }
+    const step = frame.step, block = html("article", "flow-evidence");
+    body.append(block);
+    const startRef = edges.get(frame.edgeId) || nodes.get(frame.nodeId);
+    block.append(heading(step ? "业务步骤与源码" : frame.entryId ? "入口与处理函数" : "业务起点"),
+      html("h3", "module-title", step ? flowStepTitle(step) : flowTitle(frame.nodeId)));
+    if (step?.kind === "call") {
+      block.append(html("p", "subtle", flowModule(frame.moduleId) + " → " + flowModule(step.moduleId)));
+      if (graph.collaboration.flow.steps[step.targetId]?.length) {
+        if (flowSession.stack.some(f => f.nodeId === step.targetId))
+          block.append(html("p", "subtle", "此调用回到当前路径中的函数，递归次数取决于运行条件。"));
+        else {
+          const enter = action("查看后续业务步骤", "light-btn", () => enterFlow(step));
+          enter.id = "flow-enter";
+          block.append(enter);
+        }
+      }
+      showInferredTarget(block, edges.get(step.edgeId));
+    }
+    if (!step && frame.entryId) block.append(html("p", "subtle",
+      nodes.get(frame.entryId).label + (startRef.kind === "handles" ? " 绑定到 " : " 调用 ") + nodes.get(frame.nodeId).qualname));
+    block.append(proof(step || startRef, !!step || !!frame.entryId));
+    const site = callSites.get(step?.edgeId || frame.edgeId);
+    if (site) {
+      showConditions(block, site.conditions);
+      showValueChoices(block, site.valueChoices, "调用参数如何取值");
+    }
+    const targetBody = step?.targetId && hasExecution(step.targetId);
+    const functionId = targetBody ? step.targetId : frame.nodeId;
+    if (hasExecution(functionId))
+      block.append(action(targetBody ? "查看被调用函数的执行顺序" : "查看函数执行顺序", "text-btn", () => openExecution([functionId])));
+  }
+  function renderFlow() {
+    const frame = flowFrame(), chart = $("flow-chart"), data = graph.collaboration.flow;
+    chart.replaceChildren();
+    $("canvas-name").textContent = "业务顺序图";
+    $("canvas-count").textContent = "";
+    $("flow-start").disabled = !frame;
+    $("flow-back").hidden = flowSession.stack.length < 2;
+    if (!frame) {
+      chart.append(html("p", "small-empty", "此范围没有可定位的跨模块业务顺序。返回原图后可选择其他业务分组或模块。"));
+      return;
+    }
+    $("flow-start").value = flowStartKey(flowSession.stack[0]);
+    const involved = modules.get(frame.moduleId), rows = data.steps[frame.nodeId] || [];
+    const header = html("header", "flow-intro");
+    header.append(html("p", "flow-basis", (involved?.basis === "业务分组" ? "业务分组 · " : "") + flowModule(frame.moduleId)),
+      html("h2", "", flowTitle(frame.nodeId)), html("p", "flow-code", nodes.get(frame.nodeId).qualname));
+    const unknown = data.unresolved?.[frame.nodeId] || 0;
+    header.append(html("p", "flow-caption", "按源码读取已定位的模块调用，条件决定实际路径。模块内的数据读写可查看函数执行顺序。" +
+      (unknown ? " 另有 " + unknown + " 处调用目标未确定。" : "")));
+    chart.append(header);
+    if (frame.entryId) {
+      const edge = edges.get(frame.edgeId);
+      chart.append(action((edge?.kind === "handles" ? "入口绑定" : "入口调用") + " · " + flowModule(frame.entryModuleId) + " / " + nodes.get(frame.entryId).label +
+        " → " + flowModule(frame.moduleId), "flow-entry", () => selectStep(null)));
+    }
+    function selectStep(step) {
+      frame.step = step;
+      chosen = new Set([step?.edgeId || (!step && frame.edgeId) || frame.nodeId]);
+      inspector = "evidence";
+      currentThread = "";
+      if (graphIsFullscreen()) showFullscreenInspector(true);
+      renderInspector();
+      chart.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+    }
+    function drawLane(list, host) {
+      const lane = html("ol", "flow-lane");
+      host.append(lane);
+      for (const [i, step] of list.entries()) {
+        const item = html("li"), button = action("", "flow-step", () => {
+          selectStep(step);
+          button.setAttribute("aria-pressed","true");
+        });
+        button.dataset.line = step.line;
+        button.dataset.kind = step.kind;
+        button.setAttribute("aria-pressed",String(frame.step === step));
+        const copy = html("span", "flow-copy");
+        if (step.kind === "call") {
+          const path = html("span", "flow-route");
+          if (step.internal) path.append(html("span", "", "组内转交 · " + flowModule(frame.moduleId)));
+          else path.append(html("span", "", flowModule(frame.moduleId)), html("b", "", "→"), html("span", "", flowModule(step.moduleId)));
+          copy.append(path, html("strong", "", flowStepTitle(step)), html("code", "", step.label));
+          if (step.activation) copy.append(html("small", "", step.activation));
+        } else copy.append(html("span", "flow-control-kind", executionKinds[step.kind] || step.kind),
+          html("code", "", step.label));
+        button.append(html("span", "flow-number", i + 1), copy, html("small", "flow-line", "L" + step.line));
+        item.append(button);
+        lane.append(item);
+        for (const branch of step.branches || []) {
+          const branchBox = html("section", "flow-branch");
+          branchBox.append(html("h4", "", branch.label));
+          if (branch.steps.length) drawLane(branch.steps, branchBox);
+          else branchBox.append(html("p", "subtle", "此分支没有收录的模块调用。"));
+          item.append(branchBox);
+        }
+      }
+    }
+    drawLane(rows, chart);
+    if (!rows.length) chart.append(html("p", "small-empty", "此起点没有记录到后续模块调用。"));
+    chart.scrollTop = frame.scroll || 0;
+    const location = new URLSearchParams({view:"business-flow", node:frame.nodeId});
+    if (frame.entryId) {
+      location.set("entry", frame.entryId);
+      location.set("site", frame.edgeId);
+    }
+    executionAddress("#" + location);
+  }
   function renderGraph(initial = !wholeCallGraph) {
+    const toggle = $("business-flow-toggle");
+    toggle.hidden = !graph.collaboration?.flow || !(view === "product" || view === "collaboration");
+    toggle.textContent = flowSession ? (view === "collaboration" ? "返回协作图" : "返回业务图") : "业务顺序";
+    toggle.setAttribute("aria-pressed", String(!!flowSession));
+    $("business-flow").hidden = !flowSession;
+    $("canvas").closest(".mainpanel").classList.toggle("reading-flow", !!flowSession);
+    if (flowSession) return renderFlow();
     const drawing = $("drawing");
     drawing.replaceChildren();
     const defs = svg("defs"),
@@ -1561,6 +1897,7 @@
         range.textContent = wholeCallGraph ? "仅看直接调用" : "展开完整调用图";
       }
     }
+    $("call-execution").hidden = view !== "call" || !scopedCode.items.some(n => hasExecution(n.id));
     const sites = updateDependencyButton();
     const dependencyNodes = new Map();
     if (dependencyCaller) {
@@ -2211,6 +2548,8 @@
     }
   }
   function showEvidence(body) {
+    if (flowSession) return flowEvidence(body);
+    if (chosen.size === 1) showExecutionEntry(body, graphKeys()[0]);
     if (view === "local") return showLocalEvidence(body);
     if (requestedSource) body.append(heading("定位到的源码"), proof(requestedSource, true));
     const selected = chosen.size === 1 && graphKeys()[0];
@@ -2889,6 +3228,7 @@
     };
     function selectView(next) {
         if (graph.localOnly) return;
+        leaveFlow();
         leaveLocal(false);
         if (moduleDrill) {
           if (next === "class" || next === "call") return showModuleView(next);
@@ -2937,6 +3277,42 @@
       dependencyCaller = dependencyCaller ? null : chosen.values().next().value;
       renderGraph(false);
     };
+    $("call-execution").onclick = () => {
+      const selected = graphKeys().filter(id => id !== productRoot.id);
+      const preferred = executionFunctions(selected);
+      openExecution(preferred.length ? preferred : scopedCode.items.map(n => n.id));
+    };
+    $("business-flow-toggle").onclick = () => {
+      if (flowSession) { leaveFlow(); render(); }
+      else openFlow();
+    };
+    $("flow-start").onchange = e => {
+      const start = flowSession.starts.find(s => flowStartKey(s) === e.target.value);
+      if (!start) return;
+      flowSession.stack = [{...start}];
+      selectFlowFrame();
+    };
+    $("flow-back").onclick = () => {
+      flowSession.stack.pop();
+      selectFlowFrame();
+      $("flow-enter")?.focus({preventScroll:true});
+    };
+    $("execution-picker").onchange = e => {
+      executionSession.stack = [{id: e.target.value}];
+      renderExecution();
+    };
+    $("execution-back").onclick = () => {
+      executionSession.stack.pop();
+      renderExecution();
+      $("execution-enter")?.focus({preventScroll: true});
+    };
+    $("execution-close").onclick = () => $("execution-dialog").close();
+    $("execution-dialog").onclose = () => {
+      if (!executionSession) return;
+      if (new URLSearchParams(window.location.hash.slice(1)).get("view") === "execution")
+        executionAddress(executionSession.origin);
+      executionSession = null;
+    };
     bindCanvas();
     bindFullscreen();
     $("views").hidden = !!graph.localOnly;
@@ -2944,8 +3320,31 @@
     if (initialLocal) openLocal(initialLocal);
     else render();
     function openLinkedSource() {
-      if (graph.localOnly) return;
       const location = new URLSearchParams(window.location.hash.slice(1));
+      const id = location.get("node");
+      if (location.get("view") === "business-flow" && !graph.localOnly) {
+        if ($("execution-dialog").open) $("execution-dialog").close();
+        if (!graph.collaboration?.flow) return toast("此快照没有业务顺序数据，请用当前工作台重新导出。");
+        if (!flowSession || flowFrame()?.nodeId !== id || flowFrame()?.entryId !== (location.get("entry") || undefined) ||
+            (location.has("site") && location.get("site") !== flowFrame()?.edgeId)) {
+          selectView("product");
+          openFlow(id, location.get("entry"), location.get("site"));
+        }
+        return;
+      }
+      if (flowSession) { leaveFlow(); render(); }
+      if (location.get("view") === "execution") {
+        if (!hasExecution(id)) return toast("此快照没有收录该函数的执行顺序。");
+        if (!graph.localOnly) locateSymbol(nodes.get(id));
+        openExecution([id], graph.localOnly ? "" : "#view=call&node=" + encodeURIComponent(id));
+        return;
+      }
+      if ($("execution-dialog").open) $("execution-dialog").close();
+      if (graph.localOnly) return;
+      if (location.get("view") === "call" && nodes.has(id)) {
+        locateSymbol(nodes.get(id));
+        return;
+      }
       if (location.get("settings") === "models") {
         if (!modelDialog().open) openModelSettings();
         return;

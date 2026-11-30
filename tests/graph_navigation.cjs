@@ -64,6 +64,22 @@ async function checkCallEvidence(page, root, tmp) {
     await page.locator("#tree .symbol-result").first().click();
   }
   await openMethod(output);
+  await page.locator("#call-execution").click();
+  const flow = page.locator("#execution-dialog[open]");
+  const calls = flow.locator('.execution-step[data-kind="call"]');
+  const labels = await calls.allInnerTexts();
+  assert.equal(labels.length, 6);
+  for (const [i, code] of ["len(items)", "store(len(items))", "sqrt(4)", "store(sqrt(4))",
+      "callback(items)", "solve(callback(items))"].entries()) {
+    assert.ok(labels[i].includes(code), "Call in evaluation order: " + code);
+  }
+  await calls.nth(1).click();
+  assert.match(await flow.locator("#execution-source .source-line.focus").first().innerText(), /store\(len\(items\)\)/);
+  await flow.locator("#execution-enter").click();
+  assert.match(await flow.locator("#execution-title").innerText(), /store/);
+  await flow.locator("#execution-back").click();
+  assert.match(await flow.locator("#execution-title").innerText(), /Service\.run/);
+  await flow.locator("#execution-close").click();
   assert.equal(await panel.locator(".section-head span").innerText(), "6");
   const toggle = page.locator("#call-dependencies");
   const drawing = page.locator("#drawing");
@@ -101,12 +117,14 @@ async function checkCallEvidence(page, root, tmp) {
   const offset = current.indexOf(start) + start.length, end = current.indexOf(";</script>", offset);
   const graph = JSON.parse(current.slice(offset, end));
   delete graph.callDiagnosticVersion;
+  delete graph.executionOrder;
   graph.diagnostics = [
     {file:"service.py", line:9, end:9, caller:"method:service.py:Service.run", message:"调用目标未解析 · sqrt"},
     {file:"service.py", line:10, end:10, message:"调用目标未解析 · solve"},
   ];
   fs.writeFileSync(legacy, current.slice(0, offset) + JSON.stringify(graph).replaceAll("<", "\\u003c") + current.slice(end));
   await openMethod(legacy);
+  assert.equal(await page.locator("#call-execution").isVisible(), false);
   assert.equal(await toggle.isVisible(), false);
   assert.equal(await panel.locator(".section-head span").innerText(), "3");
   assert.equal(await panel.getByRole("button", {name:"未分类 1"}).count(), 1);
@@ -184,7 +202,8 @@ async function main() {
     await checkCallEvidence(page, root, tmp);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ initialNodes: local, fullNodes: full, fullEdges: allEdges, initialZoom: zoom,
-      classMethodAndFunctionEvidence: true, reviewLink: true, recursiveCallChain: true, directCallEvidence: true, pageErrors: errors }));
+      classMethodAndFunctionEvidence: true, reviewLink: true, recursiveCallChain: true, directCallEvidence: true,
+      orderedCallsAndDrilldown: true, pageErrors: errors }));
   } finally {
     if (browser) await browser.close();
     fs.rmSync(tmp, {recursive:true, force:true});
