@@ -1,4 +1,8 @@
+import contextlib
+import io
 import json
+import socket
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -121,3 +125,52 @@ class GenerationHttpTests(unittest.TestCase):
             self.assertEqual(status.snapshot()["failedBatch"]["batch"], 2)
         state = status.finish("provider unavailable", batch=1)
         self.assertEqual(state["failedBatch"], {"batch": 1, "files": ["1.py"], "phase": "reading"})
+
+
+class ClientDisconnectTests(unittest.TestCase):
+    def test_connection_error_is_not_reported_as_a_server_failure(self):
+        server = make_server({}, None, 0)
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                try:
+                    raise ConnectionAbortedError(10053, "你的主机中的软件中止了一个已建立的连接。")
+                except ConnectionAbortedError:
+                    server.handle_error(None, None)
+            self.assertEqual(output.getvalue(), "")
+        finally:
+            server.server_close()
+
+    def test_other_errors_still_reach_the_log(self):
+        server = make_server({}, None, 0)
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                try:
+                    raise RuntimeError("boom")
+                except RuntimeError:
+                    server.handle_error(None, None)
+            self.assertIn("RuntimeError", output.getvalue())
+        finally:
+            server.server_close()
+
+    def test_browser_hanging_up_mid_response_keeps_the_server_serving(self):
+        graph = {"name": "demo", "files": {"big.py": "x" * 2_000_000}}
+        with make_server(graph, None, 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            port = server.server_port
+            output = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(output):
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    sock.sendall(f"GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                    time.sleep(0.05)
+                    sock.close()
+                    time.sleep(0.3)
+                    with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
+                        self.assertEqual(response.status, 200)
+            finally:
+                server.shutdown()
+                thread.join()
+            self.assertNotIn("Traceback", output.getvalue())

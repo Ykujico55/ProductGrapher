@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 from contextlib import nullcontext
 from errno import ENOSPC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -74,13 +75,20 @@ def make_server(graph, discussion, port, review=None, semantics=None, models=Non
 
     class Handler(BaseHTTPRequestHandler):
         def send_bytes(self, status, data, content_type):
-            self.send_response(status)
-            self.send_header("Content-Type", content_type + "; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(data)
+            # The browser can navigate away or reload while a response is still
+            # being written; that is not an error in this process.
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type + "; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+            except ConnectionError:
+                self.close_connection = True
+                return False
+            return True
 
         def send_json(self, status, value):
             self.send_bytes(status, canonical(value).encode("utf-8"), "application/json")
@@ -222,4 +230,13 @@ def make_server(graph, discussion, port, review=None, semantics=None, models=Non
         def log_message(self, format, *args):
             logging.getLogger(__name__).debug(format, *args)
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return QuietServer(("127.0.0.1", port), Handler)
+
+
+class QuietServer(ThreadingHTTPServer):
+    """A client that hangs up mid-response must not print a traceback."""
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
